@@ -17,6 +17,7 @@ from configs.default import BaseConfig
 robot_config, device_config = BaseConfig().parse()
 from tqdm import tqdm
 from omegaconf import OmegaConf
+import argparse
 from src.devices import DEVICES_DICT
 
 kPi = 3.141592654
@@ -74,7 +75,8 @@ class G1JointIndex:
 
 child = DEVICES_DICT[device_config.type](robot_config, device_config)
 class Runner():
-    def __init__(self, device_config):
+    def __init__(self, device_config, sim):
+        self.sim = sim
         self.child = child
         self.child.launch_init(np.zeros(14))
         self.shutdown = False
@@ -183,23 +185,20 @@ class Runner():
         self.kd_dict[G1JointIndex.LeftWristYaw] = 0.5
         self.kd_dict[G1JointIndex.RightWristYaw] = 0.5
 
-
-
-
         self.update_mode_machine_ = False
 
 
     def Init(self):
+        if not self.sim:
+            self.msc = MotionSwitcherClient()
+            self.msc.SetTimeout(5.0)
+            self.msc.Init()
 
-        self.msc = MotionSwitcherClient()
-        self.msc.SetTimeout(5.0)
-        self.msc.Init()
-
-        status, result = self.msc.CheckMode()
-        while result['name']:
-            self.msc.ReleaseMode()
             status, result = self.msc.CheckMode()
-            time.sleep(1)
+            while result['name']:
+                self.msc.ReleaseMode()
+                status, result = self.msc.CheckMode()
+                time.sleep(1)
         # create publisher #
         self.arm_sdk_publisher = ChannelPublisher("rt/lowcmd", LowCmd_)
         self.arm_sdk_publisher.Init()
@@ -380,7 +379,15 @@ class Runner():
         return
 
 if __name__ == '__main__':
-    ChannelFactoryInitialize(0, 'eth0')
-    runner = Runner(device_config)
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--sim', action='store_true', help='use sim')
+    args = parser.parse_args()
+
+    if args.sim:
+
+        ChannelFactoryInitialize(1, 'lo')
+    else:
+        ChannelFactoryInitialize(0, 'eth0')
+    runner = Runner(device_config, args.sim)
     runner.Init()
     runner.run()
