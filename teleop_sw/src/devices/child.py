@@ -3,11 +3,9 @@ import sys
 import rclpy
 from rclpy.node import Node
 
-import pinocchio as pin
 from sensor_msgs.msg import JointState
 import numpy as np
 
-from pytransform3d import transformations as pt
 from omegaconf import OmegaConf
 import threading
 from threading import Lock
@@ -49,22 +47,6 @@ class Child:
 
         self.gripper_th = 0.7
         self.last_pitch, self.last_roll, self.last_yaw = None, None, None
-
-
-        # load the leader model
-        self.model, self.collision_model, self.visual_model = pin.buildModelsFromUrdf(self.control_config.asset_cfg.urdf_path,
-                                                                                      package_dirs=[self.control_config.asset_cfg.asset_dir])
-        self.data = self.model.createData()
-        self.pin_model_joint_names = [name for name in self.model.names]
-        if 'universe' in self.pin_model_joint_names:
-            self.pin_model_joint_names.remove('universe')
-        frame_mapping = {}
-        for i, frame in enumerate(self.model.frames):
-            frame_mapping[frame.name] = i
-        self.end_effector_frame_ids = [frame_mapping[name] for limb_name, name in self.control_config.end_effector_link.items()]
-        self.motion_scale = self.control_config.motion_scale
-        self.neutral_pos = getattr(self.control_config, 'neutral_pos', pin.neutral(self.model))
-        self.neutral_pos = np.array(self.neutral_pos, dtype=np.float32)
 
         self.leader_config = add_info_robot_config(self.control_config, verbose=False)
 
@@ -188,19 +170,6 @@ class Child:
         self.log_info("[Child Leaders] Gripper closed. Initializing the controller...")
         self.controller_info_for_vis['color'] = 'red'
         self.controller_info_for_vis['log'] = 'Initializing the controller...'
-
-        if not self.direct_joint_mapping:
-            pin_qpos = pin.neutral(self.model)
-            pin_qpos[self.idx_state2pin[:,0]] = curr_pose[self.idx_state2pin[:,1]]
-
-            # pin_qpos = self.positions[self.idx_state2pin]
-
-            self.init_eef_poses = self.get_eef_poses(pin_qpos)
-
-            self.init_ts, self.init_Rs = [], []
-            for Rt in self.init_eef_poses:
-                self.init_ts.append(Rt[:3])
-                self.init_Rs.append(Rt[:3, :3])
 
         self.controller_info_for_vis['color'] = 'green'
         self.controller_info_for_vis['log'] = 'Controller initialized!'
@@ -375,78 +344,20 @@ class Child:
             self.positions = new_positions
         self.leader_states = self.positions
 
-    def get_eef_poses(self, pin_qpos):
-        pin.forwardKinematics(self.model, self.data, pin_qpos)
-        eef_poses = []
-        for frame_id in self.end_effector_frame_ids:
-            oMf: pin.SE3 = pin.updateFramePlacement(self.model, self.data, frame_id)
-            xyzw_pose = pin.SE3ToXYZQUAT(oMf)
-            pose = np.concatenate(
-                [
-                    xyzw_pose[:3],
-                    np.array([xyzw_pose[6], xyzw_pose[3], xyzw_pose[4], xyzw_pose[5]]),
-                ]
-            )
-            Rt = pt.transform_from_pq(pose)
-            eef_poses.append(Rt)
-        return eef_poses
-
     def get_status(self):
-        if self.direct_joint_mapping:
-            out_pose, out_hand_pose = {}, {}
-            for leader_limb_name in self.leader_limb_names:
-                inds = self.arm_inds_dict[leader_limb_name]
-                follower_limb_name = self.control_config.limb_mapping[leader_limb_name]
-                out_pose[follower_limb_name] = self.positions[inds].copy() #* 0.0
-                out_hand_pose = None
-                if leader_limb_name in inds:
-                    inds = self.hand_inds_dict[leader_limb_name]
-                    out_hand_pose[follower_limb_name] = self.positions[inds].copy()
-            out_pose['waist'] = self.waist_euler
-            with self.command_lock:
-                self.last_command = (out_pose, out_hand_pose)
-            return (out_pose,out_hand_pose)
-        else:
-            pin_qpos = pin.neutral(self.model)
-            pin_qpos[self.idx_state2pin[:,0]] = self.positions[self.idx_state2pin[:,1]]
-            new_eef_Rts = self.get_eef_poses(pin_qpos)
-            local_pose = {}
-            arm_qpos = {}
-            if self.joint_mapping_method == 'ik_leader':
-                for Rt, init_Rt, T_inv, ik_solver, hand_ind in zip(new_eef_Rts, self.init_eef_poses,
-                                                                   self.transformation_matrices, self.ik_solvers,
-                                                                   self.hand_inds):
-                    Rt = T_inv @ Rt
-
-                    xyzw_pose = pt.pq_from_transform(Rt)
-                    pose = xyzw_pose[:3]
-                    quat = xyzw_pose[3:]
-
-                    qpos = ik_solver.solve(pose, quat)
-                    ik_solver.set_current_qpos(np.concatenate([qpos, [self.positions[hand_ind]]]))
-                    arm_qpos.append(qpos)
-
-                    new_pos = init_Rt[:3, :3].T @ Rt[:3, 3] - init_Rt[:3, :3].T @ init_Rt[:3, 3]
-                    new_R = init_Rt[:3, :3].T @ Rt[:3, :3]
-                    new_pos = new_pos * self.motion_scale
-                    new_Rt = pt.transform_from(R=new_R, p=new_pos)
-                    local_pose.append(pt.pq_from_transform(new_Rt))
-            else:
-                out_hand_pose = {}
-                for idx, (Rt, init_Rt) in enumerate(zip(new_eef_Rts, self.init_eef_poses)):
-                    new_pos = init_Rt[:3,:3].T @ Rt[:3, 3] - init_Rt[:3,:3].T @ init_Rt[:3,3]
-                    new_R = init_Rt[:3,:3].T @ Rt[:3,:3]
-                    new_pos = new_pos * self.motion_scale
-                    new_Rt = pt.transform_from(R=new_R, p=new_pos)
-                    leader_limb_name = self.leader_limb_names[idx]
-                    follower_limb_name = self.control_config.limb_mapping[leader_limb_name]
-                    local_pose[leader_limb_name] = pt.pq_from_transform(new_Rt)
-                    inds = self.hand_inds[idx]
-                    out_hand_pose[follower_limb_name] = self.positions[inds].copy()
-                arm_qpos = local_pose
-            with self.command_lock:
-                self.last_command = (arm_qpos, out_hand_pose)
-            return (arm_qpos, out_hand_pose)
+        out_pose, out_hand_pose = {}, {}
+        for leader_limb_name in self.leader_limb_names:
+            inds = self.arm_inds_dict[leader_limb_name]
+            follower_limb_name = self.control_config.limb_mapping[leader_limb_name]
+            out_pose[follower_limb_name] = self.positions[inds].copy() #* 0.0
+            out_hand_pose = None
+            if leader_limb_name in inds:
+                inds = self.hand_inds_dict[leader_limb_name]
+                out_hand_pose[follower_limb_name] = self.positions[inds].copy()
+        out_pose['waist'] = self.waist_euler
+        with self.command_lock:
+            self.last_command = (out_pose, out_hand_pose)
+        return (out_pose,out_hand_pose)
 
 
     def close(self):
@@ -460,17 +371,6 @@ class Child:
     def reset(self):
         self.last_command = None
         return
-
-    def compute_ee_pose(self, qpos: np.ndarray) -> np.ndarray:
-        pin.forwardKinematics(self.model, self.data, qpos)
-        oMf: pin.SE3 = pin.updateFramePlacement(self.model, self.data, self.ee_frame_id)
-        xyzw_pose = pin.SE3ToXYZQUAT(oMf)
-        return np.concatenate(
-            [
-                xyzw_pose[:3],
-                np.array([xyzw_pose[6], xyzw_pose[3], xyzw_pose[4], xyzw_pose[5]]),
-            ]
-        )
 
 
     def update_vis_info(self, vis_info):
